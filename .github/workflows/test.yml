@@ -1,0 +1,37 @@
+# Run the Vyrel test suite on every push and PR.
+# Catches regressions before they merge.
+#
+# Runs on 3 OS × 3 Python versions = 9 combinations.
+# No display, no network, no root required.
+
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.10', '3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install tkinter (Linux only)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+      - name: Run tests
+        run: python tests/run_tests.py
+        env:
+          # Test suite is headless-safe; don't try to open a display.
+          DISPLAY: ''
+          SDL_VIDEODRIVER: dummy
+          MPLBACKEND: Agg
