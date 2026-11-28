@@ -1,0 +1,122 @@
+# Build and release Vyrel for Linux, Windows, and macOS on every version tag.
+#
+# To release:
+#   git tag -a v1.0.0 -m "Vyrel 1.0.0"
+#   git push origin v1.0.0
+#
+# This workflow then:
+#   1. Builds Linux binaries (tar.gz) on ubuntu-latest
+#   2. Builds a Windows .exe on windows-latest
+#   3. Builds a macOS .app bundle on macos-latest
+#   4. Uploads all artifacts to a GitHub Release for the tag
+#
+# No username anywhere — reads the current repo from the workflow context.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+      - name: Build with PyInstaller
+        run: |
+          pyinstaller --name=vyrel --onefile --windowed \
+            --hidden-import=tkinter \
+            --collect-submodules=vyrel \
+            entry.py
+      - name: Package as tar.gz
+        run: |
+          cd dist
+          tar czf vyrel-linux-x86_64.tar.gz vyrel
+          ls -la
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyrel-linux
+          path: dist/vyrel-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+      - name: Build with PyInstaller
+        run: |
+          pyinstaller --name=vyrel --onefile --windowed `
+            --hidden-import=tkinter `
+            --collect-submodules=vyrel `
+            entry.py
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyrel-windows
+          path: dist/vyrel.exe
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+      - name: Build with PyInstaller
+        run: |
+          pyinstaller --name=vyrel --windowed \
+            --hidden-import=tkinter \
+            --collect-submodules=vyrel \
+            entry.py
+      - name: Package as zip
+        run: |
+          cd dist
+          zip -r vyrel-macos.zip vyrel.app
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyrel-macos
+          path: dist/vyrel-macos.zip
+
+  release:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/vyrel-linux/*.tar.gz
+            artifacts/vyrel-windows/*.exe
+            artifacts/vyrel-macos/*.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
