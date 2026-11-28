@@ -1,0 +1,64 @@
+# A small solar system: a sun, four planets and a moon.
+# Seven meshes, one render call per frame.
+#
+# Live window:  python3 -m vyrel examples/solar_system.vyr
+# No window:    python3 -m vyrel --headless --frames 60 --svg-out solar.svg examples/solar_system.vyr
+#
+# (The light is one fixed direction, so the sun is shaded like the rest.)
+
+import gfx
+import gfx3d
+import math
+
+gfx.open("Solar system", 640, 480)
+
+let sun = gfx3d.sphere(1.5, 16)
+gfx3d.set_color(sun, 255, 210, 90)
+
+# Make a planet and remember how it orbits: [mesh, radius, speed, start angle]
+fn make_planet(size, color, radius, speed, start)
+  let m = gfx3d.sphere(size, 12)
+  gfx3d.set_color(m, color)
+  return [m, radius, speed, start]
+end
+
+let planets = [
+  make_planet(0.35, "gray", 2.8, 2.4, 0),
+  make_planet(0.55, "coral", 4.2, 1.5, 90),
+  make_planet(0.6, "skyblue", 5.8, 1.0, 200),
+  make_planet(0.8, "orange", 7.6, 0.6, 300)
+]
+let moon = gfx3d.sphere(0.2, 10)
+gfx3d.set_color(moon, "white")
+
+let all = [sun, moon]
+for p in planets do
+  push(all, p[0])
+end
+
+let cam = gfx3d.camera(0, 9, 13)
+gfx3d.camera_look_at(cam, 0, 0, 0)
+gfx3d.light(0.3, 1, 0.6)
+gfx3d.ambient(0.35)
+gfx3d.background(4, 4, 14)
+
+let t = 0.0
+while not gfx.closed() do
+  t += 1.0
+
+  for p in planets do
+    let a = math.radians(p[3] + t * p[2])
+    gfx3d.set_position(p[0], p[1] * math.cos(a), 0, p[1] * math.sin(a))
+  end
+
+  # The moon circles the third planet (the blue one).
+  let earth = gfx3d.get_position(planets[2][0])
+  let m = math.radians(t * 5)
+  gfx3d.set_position(moon, earth[0] + 1.1 * math.cos(m), 0.2, earth[2] + 1.1 * math.sin(m))
+
+  gfx.clear(4, 4, 14)
+  gfx3d.render(all, cam)
+  gfx.text(8, 8, "solar system - {gfx3d.stats().ms} ms per frame", "white")
+  gfx.present()
+  gfx.delay(1)
+end

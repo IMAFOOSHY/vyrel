@@ -1,0 +1,42 @@
+# Block scope, anonymous functions, sorting by a key, and catching errors.
+
+# 1. Variables made inside a block stay inside it.
+let level = "outer"
+if true then
+  let level = "inner"
+  print("inside:  {level}")
+end
+print("outside: {level}")
+
+# 2. Every loop pass has its own variable, so these functions remember i.
+let counters = []
+for i in [1, 2, 3] do
+  push(counters, fn() => i * 10)
+end
+print([c() for c in counters])
+
+# 3. fn(...) ... end is a value: pass multi-line functions to map/filter/sort.
+let grades = map([92, 67, 78], fn(score)
+  if score >= 90 then return "A" end
+  if score >= 70 then return "C" end
+  return "F"
+end)
+print(grades)
+
+let people = [{name: "Cleo", age: 31}, {name: "Ada", age: 36}, {name: "Bo", age: 24}]
+for p in sort(people, fn(p) => p["age"]) do
+  print("{p['name']:<6}{p['age']:>3}")
+end
+
+# 4. Errors are values you can catch; throw anything.
+fn checked_div(a, b)
+  if b == 0 then throw {code: "div0", detail: "b was zero"} end
+  return a / b
+end
+
+try
+  print(checked_div(10, 4))
+  print(checked_div(1, 0))
+catch err
+  print("caught {err['code']}: {err['detail']}")
+end

@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Launcher: run Vyrel straight from a checkout, no install needed.
+
+    ./bin/vyrel examples/hello.vyr
+    ln -s "$PWD/bin/vyrel" ~/.local/bin/vyrel     # then:  vyrel file.vyr
+
+The script finds the project folder from its own real location (symlinks are
+followed), so a link in ~/.local/bin works from any directory.  Needs the
+file to be executable: ``chmod +x bin/vyrel``.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# bin/vyrel -> project root is one level up from bin/.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from vyrel.main import main  # noqa: E402  (needs the path tweak above)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

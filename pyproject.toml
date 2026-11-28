@@ -1,0 +1,32 @@
+# Packaging for Vyrel.  Runtime dependencies: none (standard library only).
+# Install for development:   pip install -e .      (then run:  vyrel file.vyr)
+# setuptools is only needed to *build*; it is not a runtime dependency.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vyrel"
+dynamic = ["version"]
+description = "A small, beginner-friendly programming language with built-in 2D graphics and software 3D."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["programming language", "interpreter", "education", "graphics"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Intended Audience :: Education",
+    "Topic :: Software Development :: Interpreters",
+]
+
+[project.scripts]
+vyrel = "vyrel.main:main"
+
+[tool.setuptools.dynamic]
+# The version is written once, in vyrel/__init__.py.
+version = { attr = "vyrel.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["vyrel", "vyrel.*"]

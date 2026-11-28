@@ -1,0 +1,42 @@
+# A guessing game: input(), random, try/catch and sys.exit().
+# Run with:  python3 -m vyrel examples/guess_number.vyr
+# Delete the random.seed line for a different secret number every run.
+# When there is nothing left to read (Ctrl-D, or a piped file) it says
+# goodbye instead of crashing.
+
+import random
+import sys
+
+random.seed(7)
+let secret = random.randint(1, 20)
+let tries = 0
+
+print("I'm thinking of a number from 1 to 20.")
+while true do
+  let line = ""
+  try
+    line = input("Your guess: ")
+  catch e
+    print("")
+    print("No more input - goodbye!")
+    sys.exit(0)
+  end
+
+  let guess = 0
+  try
+    guess = int(line)
+  catch e
+    print("Please type a whole number.")
+    continue
+  end
+
+  tries += 1
+  if guess < secret then
+    print("Too low.")
+  elif guess > secret then
+    print("Too high.")
+  else
+    print("Correct! You needed {tries} guess(es).")
+    break
+  end
+end

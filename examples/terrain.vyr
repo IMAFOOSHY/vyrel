@@ -1,0 +1,87 @@
+# A rolling landscape built from a height map, with water and an orbiting
+# camera.  Shows gfx3d.mesh (your own vertices and triangles) and camera_orbit.
+#
+# Live window:  python3 -m vyrel examples/terrain.vyr
+# No window:    python3 -m vyrel --headless --frames 60 --svg-out terrain.svg examples/terrain.vyr
+
+import gfx
+import gfx3d
+import math
+
+gfx.open("Terrain", 640, 480)
+
+let size = 28          # squares along each side
+let spacing = 0.5      # world units per square
+let water_level = -0.2
+
+# Height of the ground at grid point (i, j): a few overlapping waves.
+fn height(i, j)
+  let x = i * 0.35
+  let z = j * 0.35
+  return 1.2 * math.sin(x) * math.cos(z * 0.8) + 0.5 * math.sin(x * 2.3 + z * 1.7)
+end
+
+# One list of vertices on a grid, row by row.
+let verts = []
+let heights = []
+for j in range(size + 1) do
+  for i in range(size + 1) do
+    let h = height(i, j)
+    push(heights, h)
+    push(verts, [(i - size / 2) * spacing, h, (j - size / 2) * spacing])
+  end
+end
+
+# Triangles are split by height into three meshes so each gets a color.
+let sand = []
+let grass = []
+let rock = []
+for j in range(size) do
+  for i in range(size) do
+    let a = j * (size + 1) + i      # this corner, the one to the right (b),
+    let b = a + 1                   # the one below (c) and the one diagonal (d)
+    let c = a + size + 1
+    let d = c + 1
+    let avg = (heights[a] + heights[b] + heights[c] + heights[d]) / 4
+    let band = grass
+    if avg < 0.1 then
+      band = sand
+    elif avg > 0.8 then
+      band = rock
+    end
+    push(band, [a, c, b])           # counter-clockwise seen from above
+    push(band, [b, c, d])
+  end
+end
+
+let scene = []
+let colors = [[sand, [222, 200, 140]], [grass, [70, 150, 70]], [rock, [130, 125, 120]]]
+for pair in colors do
+  if len(pair[0]) > 0 then
+    let m = gfx3d.mesh(verts, pair[0])
+    gfx3d.set_color(m, pair[1])
+    push(scene, m)
+  end
+end
+
+let water = gfx3d.plane(size * spacing, size * spacing, 1)
+gfx3d.move(water, 0, water_level, 0)
+gfx3d.set_color(water, 40, 100, 190)
+push(scene, water)
+
+let cam = gfx3d.camera(0, 5, 10)
+gfx3d.camera_look_at(cam, 0, 0, 0)
+gfx3d.light(1, 1.5, 0.6)
+gfx3d.background(150, 200, 235)
+
+let yaw = 0.0
+while not gfx.closed() do
+  yaw += 0.8
+  gfx3d.camera_orbit(cam, yaw, 30, 11)
+
+  gfx.clear(150, 200, 235)
+  gfx3d.render(scene, cam)
+  gfx.text(8, 8, "terrain - {gfx3d.stats().drawn} triangles drawn", "black")
+  gfx.present()
+  gfx.delay(1)
+end

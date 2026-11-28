@@ -1,0 +1,18 @@
+# Command-line arguments: greet everyone named after the program.
+# Run with:  python3 -m vyrel examples/cli_args.vyr Ada Grace Linus
+# With no names it greets "world" and shows how to pass some.
+
+import sys
+
+# sys.argv[0] is this program's path; the arguments follow it.
+let names = slice(sys.argv, 1)
+
+if len(names) == 0 then
+  print("No names given - try:  python3 -m vyrel examples/cli_args.vyr Ada Grace")
+  names = ["world"]
+end
+
+for name in names do
+  print("Hello, {name}!")
+end
+print("({len(sys.argv) - 1} argument(s) after {sys.argv[0]})")

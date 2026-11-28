@@ -1,0 +1,33 @@
+# Phase 12 tour: if-expressions, list comprehensions, slice steps, format specs.
+
+# 1. if ... then ... else ... end as a value (else is required)
+let scores = [92, 67, 78, 45, 88]
+for s in scores do
+  let grade = if s >= 90 then "A" elif s >= 80 then "B" elif s >= 70 then "C" else "F" end
+  print("{s:>3}  {grade}")
+end
+
+# 2. List comprehensions
+let squares = [n * n for n in range(1, 8)]
+let evens = [n for n in squares if n % 2 == 0]
+print("squares: {squares}")
+print("evens:   {evens}")
+let table = {apples: 1.5, pears: 0.75, plums: 2.25}
+let cheap = [name for name, price in table if price < 2]
+print("cheap:   {cheap}")
+
+# 3. Slices with a step
+let letters = "abcdefghij"
+print(letters[::2])      # every second letter
+print(letters[::-1])     # reversed
+print(squares[1:6:2])
+
+# 4. Format specs: width, alignment, decimals, thousands, percent
+print("{'item':<8}{'price':>8}")
+for name, price in table do
+  print("{name:<8}{price:>8.2f}")
+end
+let total = 1234567.891
+print("total: {total:,.2f}")
+print("ratio: {0.256:.1%}")
+print("id:    {42:05d}")

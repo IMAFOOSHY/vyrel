@@ -1,0 +1,40 @@
+# Wireframe 3D - a spinning cube with a sphere orbiting it.
+#
+# Live window:   python3 -m vyrel examples/wireframe_cube.vyr
+# No window:     python3 -m vyrel --headless --frames 90 --svg-out cube.svg examples/wireframe_cube.vyr
+#
+# Angles in gfx3d are in degrees.  Close the window to exit.
+
+import gfx
+import gfx3d
+import math
+
+gfx.open("Wireframe 3D", 640, 480)
+
+let cube = gfx3d.cube(2)
+let ball = gfx3d.sphere(0.7, 14)
+let floor = gfx3d.plane(10, 10, 10)
+gfx3d.move(floor, 0, -1.6, 0)
+
+let cam = gfx3d.camera(0, 2.5, 7)
+gfx3d.camera_look_at(cam, 0, 0, 0)
+
+let angle = 0.0
+
+while not gfx.closed() do
+  angle += 1.2
+
+  gfx3d.set_rotation(cube, angle * 0.6, angle, 0)
+
+  let a = math.radians(angle * 2)
+  gfx3d.set_position(ball, 3.2 * math.cos(a), math.sin(a * 1.5), 3.2 * math.sin(a))
+
+  gfx.clear(10, 10, 24)
+  gfx3d.draw_wireframe(floor, cam, "gray")
+  gfx3d.draw_wireframe(cube, cam, "orange")
+  gfx3d.draw_wireframe(ball, cam, "skyblue")
+  gfx.text(8, 8, "cube: {gfx3d.vertex_count(cube)} vertices, {gfx3d.edge_count(cube)} edges", "white")
+
+  gfx.present()
+  gfx.delay(16)
+end

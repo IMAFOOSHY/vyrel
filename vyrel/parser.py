@@ -1,0 +1,960 @@
+"""Recursive-descent parser for Vyrel.
+
+Consumes the token list produced by :class:`vyrel.lexer.Lexer` and produces an
+AST of :mod:`vyrel.ast_nodes` nodes.  Follows the EBNF in spec section 2,
+using precedence-climbing for binary operators.
+
+Design choices documented in ``docs/DECISIONS.md``:
+
+* ``fn(x) => expr`` (arrow form) is valid anywhere an expression is allowed.
+* Block-form ``fn … end`` is valid only as a declaration; a block-form
+  function used as a *value* is not yet supported (see DECISIONS).
+* Binary operator precedence (high to low):
+    **  (right-assoc)
+    unary - not
+    * / // %
+    + -
+    == != < <= > >= in
+    and
+    or
+* ``match`` arms use ``then`` (per the quick reference), not ``=>``.
+"""
+
+from __future__ import annotations
+
+from typing import List, Optional, Tuple
+
+from . import ast_nodes as ast
+from .errors import ParseError, VyrelError  # ParseError re-exported
+from .lexer import Lexer
+from .tokens import InterpPart, Token, TokenType
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers                                                               #
+# --------------------------------------------------------------------------- #
+
+
+def _is_kw(tok: Token, text: str) -> bool:
+    return tok.type is TokenType.KEYWORD and tok.value == text
+
+
+class Parser:
+    """Recursive-descent parser.
+
+    Usage::
+
+        tokens = Lexer(source).tokenize()
+        program = Parser(tokens).parse_program()
+    """
+
+    def __init__(self, tokens: List[Token]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+        self._allow_block_fn = False
+        self._loop_depth = 0   # inside while/for bodies (for break/continue)
+        self._fn_depth = 0     # inside function bodies (for return)
+
+    # ------------------------------------------------------------------ #
+    # Token cursor                                                       #
+    # ------------------------------------------------------------------ #
+
+    def _peek(self, offset: int = 0) -> Token:
+        idx = self.pos + offset
+        if idx >= len(self.tokens):
+            return self.tokens[-1]
+        return self.tokens[idx]
+
+    def _advance(self) -> Token:
+        tok = self.tokens[self.pos]
+        if tok.type is not TokenType.EOF:
+            self.pos += 1
+        return tok
+
+    def _check(self, tt: TokenType) -> bool:
+        return self._peek().type is tt
+
+    def _check_kw(self, text: str) -> bool:
+        return _is_kw(self._peek(), text)
+
+    def _match(self, tt: TokenType) -> Optional[Token]:
+        if self._check(tt):
+            return self._advance()
+        return None
+
+    def _match_kw(self, text: str) -> Optional[Token]:
+        if self._check_kw(text):
+            return self._advance()
+        return None
+
+    def _expect(self, tt: TokenType, what: str) -> Token:
+        tok = self._peek()
+        if tok.type is not tt:
+            raise ParseError(
+                f"expected {what}, found {self._describe(tok)}",
+                line=tok.line, column=tok.column,
+            )
+        return self._advance()
+
+    def _expect_kw(self, text: str) -> Token:
+        tok = self._peek()
+        if not _is_kw(tok, text):
+            raise ParseError(
+                f"expected '{text}', found {self._describe(tok)}",
+                line=tok.line, column=tok.column,
+            )
+        return self._advance()
+
+    @staticmethod
+    def _describe(tok: Token) -> str:
+        if tok.type is TokenType.EOF:
+            return "end of file"
+        if tok.type is TokenType.NEWLINE:
+            return "end of line"
+        if tok.type is TokenType.KEYWORD:
+            return f"'{tok.value}'"
+        if tok.text:
+            return f"'{tok.text}'"
+        return tok.type.name.lower()
+
+    # ------------------------------------------------------------------ #
+    # Statement-level newline handling                                   #
+    # ------------------------------------------------------------------ #
+
+    def _skip_newlines(self) -> None:
+        while self._check(TokenType.NEWLINE):
+            self._advance()
+
+    def _at_block_end(self) -> bool:
+        return self._check(TokenType.EOF) or self._check_kw("end") \
+            or self._check_kw("elif") or self._check_kw("else") \
+            or self._check_kw("catch") or self._check_kw("finally") \
+            or self._check_kw("case")
+
+    def _parse_block(self) -> Tuple[ast.Stmt, ...]:
+        stmts: List[ast.Stmt] = []
+        self._skip_newlines()
+        while not self._at_block_end():
+            stmts.append(self._parse_statement())
+            self._skip_newlines()
+        return tuple(stmts)
+
+    # ------------------------------------------------------------------ #
+    # Top level                                                          #
+    # ------------------------------------------------------------------ #
+
+    def parse_program(self) -> ast.Program:
+        start = self._peek()
+        body: List[ast.Stmt] = []
+        self._skip_newlines()
+        while not self._check(TokenType.EOF):
+            body.append(self._parse_statement())
+            self._skip_newlines()
+        return ast.Program(body=tuple(body), line=start.line, column=start.column)
+
+    # ------------------------------------------------------------------ #
+    # Statements                                                         #
+    # ------------------------------------------------------------------ #
+
+    def _parse_statement(self) -> ast.Stmt:
+        tok = self._peek()
+
+        if tok.type is TokenType.KEYWORD:
+            kw = tok.value
+            if kw in ("let", "const"):
+                return self._parse_let()
+            if kw == "return":
+                return self._parse_return()
+            if kw in ("break", "continue"):
+                self._advance()
+                if self._loop_depth == 0:
+                    raise ParseError(
+                        f"'{kw}' can only be used inside a 'while' or "
+                        f"'for' loop",
+                        line=tok.line, column=tok.column,
+                    )
+                node = ast.BreakStmt if kw == "break" else ast.ContinueStmt
+                return node(line=tok.line, column=tok.column)
+            if kw == "if":
+                return self._parse_if()
+            if kw == "while":
+                return self._parse_while()
+            if kw == "for":
+                return self._parse_for()
+            if kw == "throw":
+                self._advance()
+                val = self._parse_expr()
+                return ast.ThrowStmt(value=val, line=tok.line, column=tok.column)
+            if kw == "try":
+                return self._parse_try()
+            if kw == "match":
+                return self._parse_match()
+            if kw == "fn":
+                return self._parse_function_decl()
+            if kw == "class":
+                return self._parse_class_decl()
+            if kw == "import":
+                return self._parse_import()
+            if kw == "from":
+                return self._parse_from_import()
+
+        expr = self._parse_expr()
+        nxt = self._peek()
+        if nxt.type in (
+            TokenType.ASSIGN, TokenType.PLUS_ASSIGN, TokenType.MINUS_ASSIGN,
+            TokenType.STAR_ASSIGN, TokenType.SLASH_ASSIGN,
+            TokenType.PERCENT_ASSIGN,
+        ):
+            op_map = {
+                TokenType.ASSIGN: "=",
+                TokenType.PLUS_ASSIGN: "+=",
+                TokenType.MINUS_ASSIGN: "-=",
+                TokenType.STAR_ASSIGN: "*=",
+                TokenType.SLASH_ASSIGN: "/=",
+                TokenType.PERCENT_ASSIGN: "%=",
+            }
+            if not isinstance(expr, (ast.Ident, ast.Index, ast.Attr)):
+                raise ParseError(
+                    "cannot assign to this expression",
+                    line=nxt.line, column=nxt.column,
+                )
+            self._advance()
+            value = self._parse_expr()
+            return ast.AssignStmt(
+                target=expr, op=op_map[nxt.type], value=value,
+                line=expr.line, column=expr.column,
+            )
+        return ast.ExprStmt(expr=expr, line=expr.line, column=expr.column)
+
+    def _parse_let(self) -> ast.LetStmt:
+        kw_tok = self._advance()
+        is_const = kw_tok.value == "const"
+        name_tok = self._expect(TokenType.IDENT, "a variable name")
+        self._expect(TokenType.ASSIGN, "'='")
+        value = self._parse_expr()
+        return ast.LetStmt(
+            name=name_tok.value, value=value, is_const=is_const,
+            line=kw_tok.line, column=kw_tok.column,
+        )
+
+    def _parse_return(self) -> ast.ReturnStmt:
+        kw_tok = self._advance()
+        if self._fn_depth == 0:
+            raise ParseError(
+                "'return' can only be used inside a function",
+                line=kw_tok.line, column=kw_tok.column,
+            )
+        if self._check(TokenType.NEWLINE) or self._check(TokenType.EOF) \
+                or self._at_block_end():
+            return ast.ReturnStmt(value=None, line=kw_tok.line, column=kw_tok.column)
+        val = self._parse_expr()
+        return ast.ReturnStmt(value=val, line=kw_tok.line, column=kw_tok.column)
+
+    def _parse_if(self) -> ast.IfStmt:
+        kw_tok = self._advance()
+        branches: List[Tuple[ast.Expr, Tuple[ast.Stmt, ...]]] = []
+        cond = self._parse_expr()
+        self._expect_kw("then")
+        body = self._parse_block()
+        branches.append((cond, body))
+        while self._check_kw("elif"):
+            self._advance()
+            c = self._parse_expr()
+            self._expect_kw("then")
+            b = self._parse_block()
+            branches.append((c, b))
+        else_body: Tuple[ast.Stmt, ...] = ()
+        if self._check_kw("else"):
+            self._advance()
+            else_body = self._parse_block()
+        self._expect_kw("end")
+        return ast.IfStmt(
+            branches=tuple(branches), else_body=else_body,
+            line=kw_tok.line, column=kw_tok.column,
+        )
+
+    def _parse_while(self) -> ast.WhileStmt:
+        kw_tok = self._advance()
+        cond = self._parse_expr()
+        self._expect_kw("do")
+        body = self._parse_loop_body()
+        self._expect_kw("end")
+        return ast.WhileStmt(
+            condition=cond, body=body,
+            line=kw_tok.line, column=kw_tok.column,
+        )
+
+    def _parse_for(self) -> ast.ForStmt:
+        kw_tok = self._advance()
+        first = self._expect(TokenType.IDENT, "a loop variable name")
+        key_name: Optional[str] = None
+        value_name = first.value
+        if self._match(TokenType.COMMA):
+            key_name = first.value
+            second = self._expect(TokenType.IDENT, "a second loop variable")
+            value_name = second.value
+        self._expect_kw("in")
+        it = self._parse_expr()
+        self._expect_kw("do")
+        body = self._parse_loop_body()
+        self._expect_kw("end")
+        return ast.ForStmt(
+            key_name=key_name, value_name=value_name, iterable=it, body=body,
+            line=kw_tok.line, column=kw_tok.column,
+        )
+
+    def _parse_try(self) -> ast.TryStmt:
+        kw_tok = self._advance()
+        body = self._parse_block()
+        catch_name: Optional[str] = None
+        catch_body: Tuple[ast.Stmt, ...] = ()
+        if self._check_kw("catch"):
+            self._advance()
+            name_tok = self._expect(TokenType.IDENT, "an error variable name")
+            catch_name = name_tok.value
+            catch_body = self._parse_block()
+        finally_body: Tuple[ast.Stmt, ...] = ()
+        if self._check_kw("finally"):
+            self._advance()
+            finally_body = self._parse_block()
+        self._expect_kw("end")
+        if catch_name is None and not finally_body:
+            raise ParseError(
+                "a 'try' block needs at least a 'catch' or a 'finally'",
+                line=kw_tok.line, column=kw_tok.column,
+            )
+        return ast.TryStmt(
+            body=body, catch_name=catch_name, catch_body=catch_body,
+            finally_body=finally_body,
+            line=kw_tok.line, column=kw_tok.column,
+        )
+
+    def _parse_match(self) -> ast.MatchStmt:
+        kw_tok = self._advance()
+        subject = self._parse_expr()
+        self._skip_newlines()
+        arms: List[ast.MatchArm] = []
+        else_body: Tuple[ast.Stmt, ...] = ()
+        while self._check_kw("case"):
+            case_tok = self._advance()
+            patterns: List[object] = []
+            while True:
+                patterns.append(self._parse_pattern_literal())
+                if not self._match(TokenType.COMMA):
+                    break
+            self._expect_kw("then")
+            body = self._parse_block()
+            arms.append(ast.MatchArm(
+                patterns=tuple(patterns), body=body,
+                line=case_tok.line, column=case_tok.column,
+            ))
+            self._skip_newlines()
+        if self._check_kw("else"):
+            self._advance()
+            else_body = self._parse_block()
+            self._skip_newlines()
+        self._expect_kw("end")
+        if not arms:
+            raise ParseError(
+                "'match' needs at least one 'case'",
+                line=kw_tok.line, column=kw_tok.column,
+            )
+        return ast.MatchStmt(
+            subject=subject, arms=tuple(arms), else_body=else_body,
+            line=kw_tok.line, column=kw_tok.column,
+        )
+
+    def _parse_pattern_literal(self) -> object:
+        tok = self._peek()
+        if tok.type is TokenType.INT or tok.type is TokenType.FLOAT:
+            self._advance()
+            return tok.value
+        if tok.type is TokenType.STRING:
+            self._advance()
+            return tok.value
+        if _is_kw(tok, "true"):
+            self._advance()
+            return True
+        if _is_kw(tok, "false"):
+            self._advance()
+            return False
+        if _is_kw(tok, "nil"):
+            self._advance()
+            return None
+        raise ParseError(
+            "expected a literal value (number, string, true, false, nil)",
+            line=tok.line, column=tok.column,
+        )
+
+    def _parse_function_decl(self) -> ast.FunctionDecl:
+        fn_tok = self._advance()
+        name_tok = self._expect(TokenType.IDENT, "a function name")
+        params = self._parse_params()
+        body = self._parse_fn_body()
+        self._expect_kw("end")
+        return ast.FunctionDecl(
+            name=name_tok.value, params=params, body=body,
+            line=fn_tok.line, column=fn_tok.column,
+        )
+
+    def _parse_class_decl(self) -> ast.ClassDecl:
+        cls_tok = self._advance()
+        name_tok = self._expect(TokenType.IDENT, "a class name")
+        superclass: Optional[str] = None
+        if self._match_kw("extends"):
+            sup_tok = self._expect(TokenType.IDENT, "a superclass name")
+            superclass = sup_tok.value
+        self._skip_newlines()
+        methods: List[ast.FunctionDecl] = []
+        while not self._check_kw("end") and not self._check(TokenType.EOF):
+            if not self._check_kw("fn"):
+                tok = self._peek()
+                raise ParseError(
+                    "expected 'fn' (a method declaration) or 'end'",
+                    line=tok.line, column=tok.column,
+                )
+            methods.append(self._parse_function_decl())
+            self._skip_newlines()
+        self._expect_kw("end")
+        return ast.ClassDecl(
+            name=name_tok.value, superclass=superclass, methods=tuple(methods),
+            line=cls_tok.line, column=cls_tok.column,
+        )
+
+    def _parse_import(self) -> ast.ImportStmt:
+        import_tok = self._advance()
+        tok = self._peek()
+        if tok.type is TokenType.IDENT:
+            self._advance()
+            module = tok.value
+            is_file = False
+        elif tok.type is TokenType.STRING:
+            self._advance()
+            module = tok.value
+            is_file = True
+        else:
+            raise ParseError(
+                "expected a module name or a file path after 'import'",
+                line=tok.line, column=tok.column,
+            )
+        alias: Optional[str] = None
+        if self._match_kw("as"):
+            alias_tok = self._expect(TokenType.IDENT, "an alias name")
+            alias = alias_tok.value
+        return ast.ImportStmt(
+            module=module, is_file=is_file, alias=alias,
+            line=import_tok.line, column=import_tok.column,
+        )
+
+    def _parse_from_import(self) -> ast.FromImportStmt:
+        from_tok = self._advance()
+        tok = self._peek()
+        if tok.type is TokenType.IDENT:
+            self._advance()
+            module = tok.value
+            is_file = False
+        elif tok.type is TokenType.STRING:
+            self._advance()
+            module = tok.value
+            is_file = True
+        else:
+            raise ParseError(
+                "expected a module name or a file path after 'from'",
+                line=tok.line, column=tok.column,
+            )
+        self._expect_kw("import")
+        names: List[Tuple[str, Optional[str]]] = []
+        while True:
+            name_tok = self._expect(TokenType.IDENT, "an imported name")
+            alias: Optional[str] = None
+            if self._match_kw("as"):
+                alias_tok = self._expect(TokenType.IDENT, "an alias name")
+                alias = alias_tok.value
+            names.append((name_tok.value, alias))
+            if not self._match(TokenType.COMMA):
+                break
+        return ast.FromImportStmt(
+            module=module, is_file=is_file, names=tuple(names),
+            line=from_tok.line, column=from_tok.column,
+        )
+
+    # ------------------------------------------------------------------ #
+    # Parameters                                                         #
+    # ------------------------------------------------------------------ #
+
+    def _parse_params(self) -> Tuple[ast.Param, ...]:
+        self._expect(TokenType.LPAREN, "'('")
+        params: List[ast.Param] = []
+        if not self._check(TokenType.RPAREN):
+            while True:
+                name_tok = self._expect(TokenType.IDENT, "a parameter name")
+                default: Optional[ast.Expr] = None
+                if self._match(TokenType.ASSIGN):
+                    default = self._parse_expr()
+                params.append(ast.Param(
+                    name=name_tok.value, default=default,
+                    line=name_tok.line, column=name_tok.column,
+                ))
+                if not self._match(TokenType.COMMA):
+                    break
+        self._expect(TokenType.RPAREN, "')'")
+        return tuple(params)
+
+    # ------------------------------------------------------------------ #
+    # Expressions — precedence-climbing                                  #
+    # ------------------------------------------------------------------ #
+
+    def _parse_expr(self) -> ast.Expr:
+        return self._parse_or()
+
+    def _parse_or(self) -> ast.Expr:
+        left = self._parse_and()
+        while self._check_kw("or"):
+            tok = self._advance()
+            right = self._parse_and()
+            left = ast.BinaryOp(
+                op="or", left=left, right=right,
+                line=tok.line, column=tok.column,
+            )
+        return left
+
+    def _parse_and(self) -> ast.Expr:
+        left = self._parse_not()
+        while self._check_kw("and"):
+            tok = self._advance()
+            right = self._parse_not()
+            left = ast.BinaryOp(
+                op="and", left=left, right=right,
+                line=tok.line, column=tok.column,
+            )
+        return left
+
+    def _parse_not(self) -> ast.Expr:
+        if self._check_kw("not"):
+            tok = self._advance()
+            operand = self._parse_not()
+            return ast.UnaryOp(
+                op="not", operand=operand,
+                line=tok.line, column=tok.column,
+            )
+        return self._parse_comparison()
+
+    _COMPARISON_TYPES = {
+        TokenType.EQ: "==",
+        TokenType.NOT_EQ: "!=",
+        TokenType.LT: "<",
+        TokenType.LE: "<=",
+        TokenType.GT: ">",
+        TokenType.GE: ">=",
+    }
+
+    def _parse_comparison(self) -> ast.Expr:
+        left = self._parse_additive()
+        while True:
+            tok = self._peek()
+            if tok.type in self._COMPARISON_TYPES:
+                self._advance()
+                op = self._COMPARISON_TYPES[tok.type]
+                right = self._parse_additive()
+                left = ast.BinaryOp(
+                    op=op, left=left, right=right,
+                    line=tok.line, column=tok.column,
+                )
+            elif _is_kw(tok, "in"):
+                self._advance()
+                right = self._parse_additive()
+                left = ast.BinaryOp(
+                    op="in", left=left, right=right,
+                    line=tok.line, column=tok.column,
+                )
+            else:
+                break
+        return left
+
+    def _parse_additive(self) -> ast.Expr:
+        left = self._parse_multiplicative()
+        while self._check(TokenType.PLUS) or self._check(TokenType.MINUS):
+            tok = self._advance()
+            op = "+" if tok.type is TokenType.PLUS else "-"
+            right = self._parse_multiplicative()
+            left = ast.BinaryOp(
+                op=op, left=left, right=right,
+                line=tok.line, column=tok.column,
+            )
+        return left
+
+    def _parse_multiplicative(self) -> ast.Expr:
+        left = self._parse_unary()
+        while True:
+            tok = self._peek()
+            if tok.type in (TokenType.STAR, TokenType.SLASH,
+                            TokenType.DOUBLE_SLASH, TokenType.PERCENT):
+                self._advance()
+                op_map = {
+                    TokenType.STAR: "*",
+                    TokenType.SLASH: "/",
+                    TokenType.DOUBLE_SLASH: "//",
+                    TokenType.PERCENT: "%",
+                }
+                right = self._parse_unary()
+                left = ast.BinaryOp(
+                    op=op_map[tok.type], left=left, right=right,
+                    line=tok.line, column=tok.column,
+                )
+            else:
+                break
+        return left
+
+    def _parse_unary(self) -> ast.Expr:
+        if self._check(TokenType.MINUS):
+            tok = self._advance()
+            operand = self._parse_unary()
+            return ast.UnaryOp(
+                op="-", operand=operand,
+                line=tok.line, column=tok.column,
+            )
+        return self._parse_power()
+
+    def _parse_power(self) -> ast.Expr:
+        base = self._parse_postfix()
+        if self._check(TokenType.DOUBLE_STAR):
+            tok = self._advance()
+            exponent = self._parse_unary()
+            return ast.BinaryOp(
+                op="**", left=base, right=exponent,
+                line=tok.line, column=tok.column,
+            )
+        return base
+
+    def _parse_postfix(self) -> ast.Expr:
+        expr = self._parse_primary()
+        while True:
+            tok = self._peek()
+            if tok.type is TokenType.LPAREN:
+                expr = self._parse_call(expr)
+            elif tok.type is TokenType.LBRACKET:
+                expr = self._parse_index_or_slice(expr)
+            elif tok.type is TokenType.DOT:
+                self._advance()
+                name_tok = self._expect(TokenType.IDENT, "an attribute name")
+                expr = ast.Attr(
+                    target=expr, name=name_tok.value,
+                    line=tok.line, column=tok.column,
+                )
+            else:
+                break
+        return expr
+
+    def _parse_call(self, func: ast.Expr) -> ast.Call:
+        lp = self._expect(TokenType.LPAREN, "'('")
+        args: List[ast.Expr] = []
+        if not self._check(TokenType.RPAREN):
+            while True:
+                args.append(self._parse_expr())
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.RPAREN):
+                    break
+        self._expect(TokenType.RPAREN, "')'")
+        return ast.Call(
+            func=func, args=tuple(args),
+            line=lp.line, column=lp.column,
+        )
+
+    def _parse_index_or_slice(self, target: ast.Expr) -> ast.Expr:
+        lb = self._expect(TokenType.LBRACKET, "'['")
+        lower: Optional[ast.Expr] = None
+        if not self._check(TokenType.COLON):
+            lower = self._parse_expr()
+        if self._match(TokenType.COLON):
+            upper: Optional[ast.Expr] = None
+            step: Optional[ast.Expr] = None
+            if not self._check(TokenType.RBRACKET) \
+                    and not self._check(TokenType.COLON):
+                upper = self._parse_expr()
+            if self._match(TokenType.COLON):  # x[a:b:step], x[::2], x[::-1]
+                if not self._check(TokenType.RBRACKET):
+                    step = self._parse_expr()
+            self._expect(TokenType.RBRACKET, "']'")
+            return ast.Slice(
+                target=target, lower=lower, upper=upper, step=step,
+                line=lb.line, column=lb.column,
+            )
+        if lower is None:
+            raise ParseError(
+                "empty index '[]' is not allowed",
+                line=lb.line, column=lb.column,
+            )
+        self._expect(TokenType.RBRACKET, "']'")
+        return ast.Index(
+            target=target, index=lower,
+            line=lb.line, column=lb.column,
+        )
+
+    def _parse_primary(self) -> ast.Expr:
+        tok = self._peek()
+
+        if tok.type is TokenType.INT:
+            self._advance()
+            return ast.IntLit(value=tok.value, line=tok.line, column=tok.column)
+        if tok.type is TokenType.FLOAT:
+            self._advance()
+            return ast.FloatLit(value=tok.value, line=tok.line, column=tok.column)
+        if tok.type is TokenType.STRING:
+            self._advance()
+            return ast.StringLit(value=tok.value, line=tok.line, column=tok.column)
+        if tok.type is TokenType.TEMPLATE:
+            self._advance()
+            return self._build_template(tok)
+
+        if _is_kw(tok, "true"):
+            self._advance()
+            return ast.BoolLit(value=True, line=tok.line, column=tok.column)
+        if _is_kw(tok, "false"):
+            self._advance()
+            return ast.BoolLit(value=False, line=tok.line, column=tok.column)
+        if _is_kw(tok, "nil"):
+            self._advance()
+            return ast.NilLit(line=tok.line, column=tok.column)
+        if _is_kw(tok, "self"):
+            self._advance()
+            return ast.SelfExpr(line=tok.line, column=tok.column)
+        if _is_kw(tok, "super"):
+            self._advance()
+            return ast.Ident(name="super", line=tok.line, column=tok.column)
+
+        if tok.type is TokenType.IDENT:
+            self._advance()
+            return ast.Ident(name=tok.value, line=tok.line, column=tok.column)
+
+        if tok.type is TokenType.LPAREN:
+            self._advance()
+            inner = self._parse_expr()
+            self._expect(TokenType.RPAREN, "')'")
+            return inner
+
+        if tok.type is TokenType.LBRACKET:
+            return self._parse_list_literal()
+
+        if tok.type is TokenType.LBRACE:
+            return self._parse_dict_literal()
+
+        if _is_kw(tok, "fn"):
+            return self._parse_fn_expr()
+
+        if _is_kw(tok, "if"):
+            return self._parse_if_expr()
+
+        prev = self.tokens[self.pos - 1] if self.pos > 0 else None
+        if (prev is not None and tok.type in (TokenType.PLUS, TokenType.MINUS)
+                and prev.type is tok.type
+                and self._peek(1).type in (TokenType.NEWLINE, TokenType.EOF)):
+            sym = tok.value if isinstance(tok.value, str) and tok.value \
+                else ("+" if tok.type is TokenType.PLUS else "-")
+            raise ParseError(
+                f"'{sym}{sym}' does not exist in Vyrel; write x {sym}= 1 "
+                f"instead",
+                line=tok.line, column=tok.column,
+            )
+        prev2 = self.tokens[self.pos - 2] if self.pos > 1 else None
+        if (prev is not None and prev2 is not None
+                and tok.type in (TokenType.NEWLINE, TokenType.EOF)
+                and prev.type is TokenType.MINUS
+                and prev2.type is TokenType.MINUS):
+            raise ParseError(
+                "'--' does not exist in Vyrel; write x -= 1 instead",
+                line=prev.line, column=prev.column,
+            )
+        raise ParseError(
+            f"unexpected {self._describe(tok)}",
+            line=tok.line, column=tok.column,
+        )
+
+    def _build_template(self, tok: Token) -> ast.TemplateExpr:
+        parts: List[object] = []
+        for item in tok.value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, InterpPart):
+                inner_tokens = Lexer(item.text).tokenize()
+                sub = Parser(inner_tokens)
+                expr = sub._parse_expr()
+                sub._skip_newlines()
+                if not sub._check(TokenType.EOF):
+                    raise ParseError(
+                        f"unexpected {sub._describe(sub._peek())} "
+                        f"in template interpolation",
+                        line=item.line, column=item.column,
+                    )
+                if item.spec:
+                    expr = ast.FormatPart(
+                        expr=expr, spec=item.spec,
+                        line=item.line, column=item.column,
+                    )
+                parts.append(expr)
+            else:
+                raise ParseError(
+                    "internal: malformed template part",
+                    line=tok.line, column=tok.column,
+                )
+        return ast.TemplateExpr(
+            parts=tuple(parts), line=tok.line, column=tok.column,
+        )
+
+    def _parse_list_literal(self) -> ast.Expr:
+        """``[a, b, c]`` or a comprehension ``[expr for x in items if c]``."""
+        lb = self._advance()
+        items: List[ast.Expr] = []
+        if not self._check(TokenType.RBRACKET):
+            first = self._parse_expr()
+            if self._check_kw("for"):
+                return self._parse_list_comprehension(lb, first)
+            items.append(first)
+            while self._match(TokenType.COMMA):
+                if self._check(TokenType.RBRACKET):
+                    break
+                items.append(self._parse_expr())
+        self._expect(TokenType.RBRACKET, "']'")
+        return ast.ListLit(items=tuple(items), line=lb.line, column=lb.column)
+
+    def _parse_list_comprehension(
+        self, lb: Token, element: ast.Expr,
+    ) -> ast.ListComp:
+        """The part after the element: ``for x in items [if cond] ]``."""
+        self._expect_kw("for")
+        first = self._expect(TokenType.IDENT, "a loop variable name")
+        key_name: Optional[str] = None
+        value_name = first.value
+        if self._match(TokenType.COMMA):
+            key_name = first.value
+            second = self._expect(TokenType.IDENT, "a second loop variable")
+            value_name = second.value
+        self._expect_kw("in")
+        iterable = self._parse_expr()
+        condition: Optional[ast.Expr] = None
+        if self._match_kw("if"):
+            condition = self._parse_expr()
+        if self._check_kw("for"):
+            tok = self._peek()
+            raise ParseError(
+                "a list comprehension can only have one 'for' (use a "
+                "normal 'for' loop for anything more complicated)",
+                line=tok.line, column=tok.column,
+            )
+        self._expect(TokenType.RBRACKET, "']'")
+        return ast.ListComp(
+            element=element, key_name=key_name, value_name=value_name,
+            iterable=iterable, condition=condition,
+            line=lb.line, column=lb.column,
+        )
+
+    def _parse_if_expr(self) -> ast.Expr:
+        """``if c then a else b end`` used as a value (Phase 12).
+
+        ``elif`` chains are allowed; ``else`` is required (an expression
+        always needs a value).  Line breaks are allowed after ``then`` and
+        ``else`` and before ``elif``/``else``/``end``.
+        """
+        kw = self._peek()
+        result = self._parse_if_chain()
+        self._skip_newlines()
+        if not self._check_kw("end"):
+            raise ParseError(
+                f"expected 'end' to finish the 'if' expression started on "
+                f"line {kw.line}, found {self._describe(self._peek())}",
+                line=self._peek().line, column=self._peek().column,
+            )
+        self._advance()
+        return result
+
+    def _parse_if_chain(self) -> ast.IfExpr:
+        kw = self._advance()  # 'if' or 'elif'
+        cond = self._parse_expr()
+        self._expect_kw("then")
+        self._skip_newlines()
+        then_value = self._parse_expr()
+        self._skip_newlines()
+        if self._check_kw("elif"):
+            else_value: ast.Expr = self._parse_if_chain()
+        elif self._match_kw("else"):
+            self._skip_newlines()
+            else_value = self._parse_expr()
+        else:
+            raise ParseError(
+                "an 'if' used as a value needs an 'else' part, like: "
+                "if a then b else c end",
+                line=kw.line, column=kw.column,
+            )
+        return ast.IfExpr(
+            cond=cond, then_value=then_value, else_value=else_value,
+            line=kw.line, column=kw.column,
+        )
+
+    def _parse_dict_literal(self) -> ast.DictLit:
+        lb = self._advance()
+        entries: List[Tuple[ast.Expr, ast.Expr]] = []
+        if not self._check(TokenType.RBRACE):
+            while True:
+                key = self._parse_expr()
+                self._expect(TokenType.COLON, "':'")
+                val = self._parse_expr()
+                entries.append((key, val))
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.RBRACE):
+                    break
+        self._expect(TokenType.RBRACE, "'}'")
+        return ast.DictLit(entries=tuple(entries), line=lb.line, column=lb.column)
+
+    def _parse_fn_expr(self) -> ast.Expr:
+        fn_tok = self._advance()
+        params = self._parse_params()
+
+        if self._check(TokenType.ARROW):
+            self._advance()
+            body = self._parse_expr()
+            return ast.Lambda(
+                params=params, body=body,
+                line=fn_tok.line, column=fn_tok.column,
+            )
+
+        # Block form: fn(x) <statements> end   (Phase 13)
+        body = self._parse_fn_body()
+        self._expect_kw("end")
+        return ast.FnExpr(
+            params=params, body=body,
+            line=fn_tok.line, column=fn_tok.column,
+        )
+
+    def _parse_loop_body(self) -> Tuple[ast.Stmt, ...]:
+        """A while/for body: 'break' and 'continue' are allowed inside."""
+        self._loop_depth += 1
+        try:
+            return self._parse_block()
+        finally:
+            self._loop_depth -= 1
+
+    def _parse_fn_body(self) -> Tuple[ast.Stmt, ...]:
+        """A function body: 'return' is allowed, but 'break'/'continue'
+        cannot reach out to a loop around the function."""
+        saved_loops, self._loop_depth = self._loop_depth, 0
+        self._fn_depth += 1
+        try:
+            return self._parse_block()
+        finally:
+            self._fn_depth -= 1
+            self._loop_depth = saved_loops
+
+
+def parse(source: str) -> ast.Program:
+    """Convenience: lex + parse a full source string."""
+    tokens = Lexer(source).tokenize()
+    try:
+        return Parser(tokens).parse_program()
+    except RecursionError:
+        # Thousands of nested brackets would otherwise crash Python itself.
+        raise ParseError(
+            "this code is nested too deeply to read - "
+            "split it into smaller pieces",
+            line=1, column=1,
+        ) from None

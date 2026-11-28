@@ -1,0 +1,64 @@
+# Bouncing ball - 2D graphics and a little physics.
+#
+# Live window:   python3 -m vyrel examples/bouncing_ball.vyr
+# No window:     python3 -m vyrel --headless --frames 120 --svg-out ball.svg examples/bouncing_ball.vyr
+#                (runs 120 frames and saves the last one as ball.svg)
+#
+# Close the window to exit.
+
+import gfx
+
+const WIDTH = 480
+const HEIGHT = 320
+const RADIUS = 20
+const GRAVITY = 0.5
+
+gfx.open("Bouncing ball", WIDTH, HEIGHT)
+
+let x = 60.0
+let y = 60.0
+let vx = 3.2
+let vy = 0.0
+let trail = []
+
+while not gfx.closed() do
+  # --- physics ---
+  vy += GRAVITY
+  x += vx
+  y += vy
+
+  if y > HEIGHT - RADIUS then
+    y = HEIGHT - RADIUS
+    vy = -vy * 0.9
+  end
+  if x < RADIUS then
+    x = RADIUS
+    vx = -vx
+  end
+  if x > WIDTH - RADIUS then
+    x = WIDTH - RADIUS
+    vx = -vx
+  end
+
+  # keep the last 12 positions for the trail
+  push(trail, [x, y])
+  if len(trail) > 12 then
+    trail = slice(trail, 1)
+  end
+
+  # --- drawing ---
+  gfx.clear("navy")
+  gfx.rect(0, HEIGHT - 4, WIDTH, 4, "gray")
+
+  for i, p in trail do
+    let fade = i / len(trail)
+    gfx.circle(p[0], p[1], 4 + fade * 8, gfx.mix("navy", "orange", fade))
+  end
+
+  gfx.circle(x, y, RADIUS, "orange")
+  gfx.circle_outline(x, y, RADIUS, "white")
+  gfx.text(8, 8, "x={round(x)}  y={round(y)}", "white")
+
+  gfx.present()
+  gfx.delay(16)
+end

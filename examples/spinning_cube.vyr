@@ -1,0 +1,34 @@
+# Solid 3D - a lit, spinning cube on a floor.  About ten lines per frame:
+# the engine does the heavy work (transform, cull, light, z-buffer, fill).
+#
+# Live window:  python3 -m vyrel examples/spinning_cube.vyr
+# No window:    python3 -m vyrel --headless --frames 60 --svg-out cube.svg examples/spinning_cube.vyr
+
+import gfx
+import gfx3d
+
+gfx.open("Spinning cube", 640, 480)
+
+let cube = gfx3d.cube(2)
+gfx3d.set_color(cube, "orange")
+let floor = gfx3d.plane(12, 12, 1)
+gfx3d.move(floor, 0, -1.5, 0)
+gfx3d.set_color(floor, 70, 90, 120)
+
+let cam = gfx3d.camera(0, 2.5, 6)
+gfx3d.camera_look_at(cam, 0, 0, 0)
+gfx3d.light(1, 2, 1.5)
+gfx3d.background(10, 10, 24)
+
+let angle = 0.0
+while not gfx.closed() do
+  angle += 1.5
+  gfx3d.set_rotation(cube, angle * 0.6, angle, 0)
+
+  gfx.clear(10, 10, 24)
+  gfx3d.render([floor, cube], cam)
+  let s = gfx3d.stats()
+  gfx.text(8, 8, "{s.drawn} triangles drawn, {s.culled} culled, {s.ms} ms", "white")
+  gfx.present()
+  gfx.delay(1)
+end

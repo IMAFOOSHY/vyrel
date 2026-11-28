@@ -1,0 +1,36 @@
+# Text and data helpers: csv, re, datetime and os working together.
+# Run with:  python3 -m vyrel examples/text_tools.vyr
+
+import csv
+import re
+import datetime
+import os
+
+# --- csv: turn text into a list of dicts, then summarize it
+let table = csv.parse_dicts("name,score\nAda,90\nGrace,95\nLinus,78\n")
+let total = 0
+for row in table do
+  total += int(row.score)
+end
+print("{len(table)} rows, average score {total / len(table)}")
+
+# --- re: find things in text (text first, then the pattern)
+# In a Vyrel string "{...}" is interpolation, so write the regex quantifier
+# {3} as \{3\}.
+let note = "Call 555-1234 or 555-9876 before 5pm."
+let phones = re.find_all(note, "[0-9]\{3\}-[0-9]\{4\}")
+let masked = re.replace(note, "[0-9]", "#")
+print("phone numbers: {phones}")
+print("masked: {masked}")
+
+# --- datetime: dates are plain dicts
+let launch = datetime.make(2026, 11, 28)
+let later = datetime.add_days(launch, 100)
+print("launch is a {datetime.weekday_name(launch)}")
+let later_text = datetime.format(later, "%Y-%m-%d")
+print("100 days later: {later_text}")
+print("days between: {datetime.diff_days(later, launch)}")
+
+# --- os: build and take apart file paths
+let path = os.join("data", "reports", "scores.csv")
+print("{os.basename(path)} lives in {os.dirname(path)} (extension {os.ext(path)})")
